@@ -3,6 +3,7 @@ import os
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from dotenv import load_dotenv
+from texts import texts
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import Message, CallbackQuery
@@ -15,24 +16,14 @@ bot = Bot(token=TOKEN)
 dp = Dispatcher()
 data = sqlite3.connect("event.db")
 cur = data.cursor()
-menu = (
-    "/events - список мероприятий\n"
-    "/sign_up - записаться на мероприятие\n"
-    "/admin - войти как администратор"
-)
-amenu = (
-    "/events - список мероприятий\n"
-    "/sign_up - записаться на мероприятие\n"
-    "/add - добавить мероприятие\n"
-    "/edit - изменить мероприятие\n"
-    "/regs - посмотреть регистрации"
-)
-
-
-def get_menu(user_id: int):
+def get_menu(user_id: int, lang):
     if check_admin(user_id, cur):
-        return amenu
-    return menu
+        return (
+    texts[lang]["admin_menu"]
+)
+    return (
+    texts[lang]["menu"]
+)
 
 
 async def main():
@@ -61,58 +52,104 @@ class Regs(StatesGroup):
     name = State()
 
 
+# Remember the language for each Telegram user.
+# 保存每个 Telegram 用户选择的语言。
+data.execute("create table if not exists languages (user_id integer primary key, lang text not null)")
+
+
+async def get_language(event):
+    row = data.execute("select lang from languages where user_id = ?", (event.from_user.id,)).fetchone()
+    return {"lang": row[0] if row else None}
+
+
+dp.message.filter(get_language)
+dp.callback_query.filter(get_language)
+
+language_question = ("На каком языке хотите общаться?\n"
+                     "Which language would you like to use?\n"
+                     "您想使用哪种语言？\n\nРусский / English / 中文")
+
+
 @dp.message(Command("start"))
-async def cmd_start(message: Message):
+async def cmd_start(message: Message, state):
+    await state.clear()
+    with data:
+        data.execute("delete from languages where user_id = ?", (message.from_user.id,))
+    await message.answer(language_question)
+
+
+@dp.message(lambda message, lang: lang is None)
+async def choose_language(message: Message, state):
+    answer = (message.text or "").strip().lower()
+    if answer in ["русский", "russian", "俄语", "ru"]:
+        lang = "ru"
+    elif answer in ["английский", "english", "英语", "en"]:
+        lang = "en"
+    elif answer in ["китайский", "chinese", "中文", "汉语", "zh"]:
+        lang = "zh"
+    else:
+        await message.answer(language_question)
+        return
+    with data:
+        data.execute("insert or replace into languages (user_id, lang) values (?, ?)",
+                     (message.from_user.id, lang))
+    await show_menu(message, lang)
+
+
+@dp.callback_query(lambda callback, lang: lang is None)
+async def request_language(callback: CallbackQuery):
+    await callback.answer()
+    await callback.message.answer(language_question)
+
+
+async def show_menu(message: Message, lang):
     print("старт")
     create_tables(data)
-    await message.answer(f"Привет! Я бот для мероприятий\n{get_menu(message.from_user.id)}")
+    await message.answer(texts[lang]["welcome"].format(get_menu(message.from_user.id, lang)))
 
 
 @dp.message(Command("events"))
-async def cmd_events(message: Message):
+async def cmd_events(message: Message, lang):
     cur.execute("select name, month, day, time, cpeople, place from events order by cast(month as int), cast(day as int), cast(time as int)")
     ev = cur.fetchall()
     if ev == []:
-        await message.answer("Мероприятий пока нет")
+        await message.answer(texts[lang]["empty"])
         return
-    mes = "Все мероприятия:\n\n"
+    mes = texts[lang]["events"]
     for i in ev:
         mes += (
-            f"{i[0]}\n"
-            f"Дата: {str(i[2]).zfill(2)}.{str(i[1]).zfill(2)}, {str(i[3]).zfill(2)}:00\n"
-            f"Количество людей: {i[4]}\n"
-            f"Место: {i[5]}\n\n"
+            texts[lang]["details"].format(i[0], str(i[2]).zfill(2), str(i[1]).zfill(2), str(i[3]).zfill(2), i[4], i[5])
         )
     await message.answer(mes)
 
 
 @dp.message(Command("add"))
-async def cmd_add(message: Message, state: FSMContext):
+async def cmd_add(message: Message, state: FSMContext, lang):
     if not check_admin(message.from_user.id, cur):
-        await message.answer("Эта команда только для администраторов")
+        await message.answer(texts[lang]["admin_only"])
         return
-    await message.answer("Введите название мероприятия")
+    await message.answer(texts[lang]["name"])
     await state.set_state(AddEvent.name)
 
 
 @dp.message(AddEvent.name)
-async def add_name(message: Message, state: FSMContext):
+async def add_name(message: Message, state: FSMContext, lang):
     await state.update_data(name=message.text)
-    await message.answer("Введите время проведения мероприятия", reply_markup=create_keyboard(24, "hour"))
+    await message.answer(texts[lang]["hour"], reply_markup=create_keyboard(24, "hour"))
     await state.set_state(AddEvent.day)
 
 
 @dp.callback_query(F.data.startswith("hour_"))
-async def cb_register(callback: CallbackQuery, state: FSMContext):
+async def cb_register(callback: CallbackQuery, state: FSMContext, lang):
     hour = int(callback.data.split("_")[1])
     await state.update_data(time=hour)
     await state.set_state(AddEvent.month)
-    await callback.message.answer("Введите месяц проведения", reply_markup=create_keyboard(12, "month"))
+    await callback.message.answer(texts[lang]["month"], reply_markup=create_keyboard(12, "month"))
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("month_"))
-async def cb_register(callback: CallbackQuery, state: FSMContext):
+async def cb_register(callback: CallbackQuery, state: FSMContext, lang):
     month = int(callback.data.split("_")[1])
     await state.update_data(month=month)
     await state.set_state(AddEvent.day)
@@ -122,28 +159,28 @@ async def cb_register(callback: CallbackQuery, state: FSMContext):
         keyboard = create_keyboard(28, "day")
     else:
         keyboard = create_keyboard(30, "day")
-    await callback.message.answer("Введите день проведения", reply_markup=keyboard)
+    await callback.message.answer(texts[lang]["day"], reply_markup=keyboard)
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("day_"))
-async def cb_register(callback: CallbackQuery, state: FSMContext):
+async def cb_register(callback: CallbackQuery, state: FSMContext, lang):
     day = int(callback.data.split("_")[1])
     await state.update_data(day=day)
     await state.set_state(AddEvent.cpeople)
-    await callback.message.answer("Введите количество людей")
+    await callback.message.answer(texts[lang]["people"])
     await callback.answer()
 
 
 @dp.message(AddEvent.cpeople)
-async def add_name(message: Message, state: FSMContext):
+async def add_name(message: Message, state: FSMContext, lang):
     await state.update_data(cpeople=message.text)
     await state.set_state(AddEvent.place)
-    await message.answer("Введите место проведения мероприятия")
+    await message.answer(texts[lang]["venue"])
 
 
 @dp.message(AddEvent.place)
-async def add_name(message: Message, state: FSMContext):
+async def add_name(message: Message, state: FSMContext, lang):
     await state.update_data(place=message.text)
     event = await state.get_data()
     print(event)
@@ -151,25 +188,25 @@ async def add_name(message: Message, state: FSMContext):
                  [event["name"], event["month"], event["day"], event["time"], event["cpeople"], event["place"]])
     data.commit()
     await state.clear()
-    await message.answer("Мероприятие добавлено")
+    await message.answer(texts[lang]["added"])
 
 
 @dp.message(Command("admin"))
-async def cmd_admin(message: Message, state: FSMContext):
+async def cmd_admin(message: Message, state: FSMContext, lang):
     if check_admin(message.from_user.id, cur):
-        await message.answer(f"Вы уже администратор\n{amenu}")
+        await message.answer(texts[lang]["already_admin"].format(get_menu(message.from_user.id, lang)))
         return
-    await message.answer("Введите пароль")
+    await message.answer(texts[lang]["password"])
     await state.set_state(Password.password)
 
 
 @dp.message(Password.password)
-async def check_password(message: Message, state: FSMContext):
+async def check_password(message: Message, state: FSMContext, lang):
     user_id = message.from_user.id
     try:
         us_password = int(message.text)
     except (ValueError, TypeError):
-        await message.answer("Неверный пароль")
+        await message.answer(texts[lang]["wrong_password"])
         return
     if us_password == int(os.environ["ADMIN_PASSWORD"]):
         cur.execute(f"""select user_id from admin where user_id = ? """, [user_id,])
@@ -177,42 +214,42 @@ async def check_password(message: Message, state: FSMContext):
         if usid is None:
             data.execute("insert into admin (user_id) values (?)", (user_id,))
             data.commit()
-            await message.answer(f"Вы теперь администратор\n{amenu}")
+            await message.answer(texts[lang]["admin_granted"].format(get_menu(message.from_user.id, lang)))
         else:
-            await message.answer(f"Вы уже администратор\n{amenu}")
+            await message.answer(texts[lang]["already_admin"].format(get_menu(message.from_user.id, lang)))
         await state.clear()
     else:
-        await message.answer("Неверный пароль")
+        await message.answer(texts[lang]["wrong_password"])
 
 
 @dp.message(Command("sign_up"))
-async def cmd_sign_up(message: Message, state: FSMContext):
+async def cmd_sign_up(message: Message, state: FSMContext, lang):
     keyboard = create_events_keyboard("signevent", cur)
     if keyboard is None:
-        await message.answer("Мероприятий пока нет")
+        await message.answer(texts[lang]["empty"])
         return
-    await message.answer("Выберите мероприятие", reply_markup=keyboard)
+    await message.answer(texts[lang]["choose"], reply_markup=keyboard)
     await state.set_state(Sign_up.placename)
 
 
 @dp.callback_query(Sign_up.placename, F.data.startswith("signevent_"))
-async def Sign_up_placename(callback: CallbackQuery, state: FSMContext):
+async def Sign_up_placename(callback: CallbackQuery, state: FSMContext, lang):
     evid = int(callback.data.split("_")[1])
     cur.execute("select name from events where id = ?", (evid,))
     x = cur.fetchone()
     if x is None:
-        await callback.message.answer("Мероприятие не найдено")
+        await callback.message.answer(texts[lang]["missing"])
         await state.clear()
         await callback.answer()
         return
     await state.update_data(name=x[0])
     await state.set_state(Sign_up.username)
-    await callback.message.answer("Введите свое имя")
+    await callback.message.answer(texts[lang]["your_name"])
     await callback.answer()
 
 
 @dp.message(Sign_up.username)
-async def cmd_sign_up(message: Message, state: FSMContext):
+async def cmd_sign_up(message: Message, state: FSMContext, lang):
     user_id = message.from_user.id
     await state.update_data(username=message.text)
     register = await state.get_data()
@@ -222,51 +259,51 @@ async def cmd_sign_up(message: Message, state: FSMContext):
     if x is None:
         cur.execute("""insert into register(user_id, username, eventname)values(?, ?, ?) """, [user_id, register["username"], register["name"]])
         data.commit()
-        await message.answer("Вы зарегистрированы на мероприятие")
+        await message.answer(texts[lang]["registered"])
     else:
-        await message.answer("Вы уже зарегистрированы на это мероприятие")
+        await message.answer(texts[lang]["duplicate"])
     await state.clear()
 
 
 @dp.message(Command("edit"))
-async def cmd_edit(message: Message, state: FSMContext):
+async def cmd_edit(message: Message, state: FSMContext, lang):
     if not check_admin(message.from_user.id, cur):
-        await message.answer("Эта команда только для администраторов")
+        await message.answer(texts[lang]["admin_only"])
         return
     keyboard = create_events_keyboard("editevent", cur)
     if keyboard is None:
-        await message.answer("Мероприятий пока нет")
+        await message.answer(texts[lang]["empty"])
         return
-    await message.answer("Выберите мероприятие", reply_markup=keyboard)
+    await message.answer(texts[lang]["choose"], reply_markup=keyboard)
     await state.set_state(Edit.name)
 
 
 @dp.callback_query(Edit.name, F.data.startswith("editevent_"))
-async def Edit_name(callback: CallbackQuery, state: FSMContext):
+async def Edit_name(callback: CallbackQuery, state: FSMContext, lang):
     evid = int(callback.data.split("_")[1])
     cur.execute("select id from events where id = ?", (evid,))
     x = cur.fetchone()
     if x is None:
-        await callback.message.answer("Мероприятие не найдено")
+        await callback.message.answer(texts[lang]["missing"])
         await state.clear()
         await callback.answer()
         return
     await state.update_data(event_id=evid)
     await state.set_state(Edit.time)
-    await callback.message.answer("Выберите новое время проведения", reply_markup=create_keyboard(24, "edit_hour"))
+    await callback.message.answer(texts[lang]["new_hour"], reply_markup=create_keyboard(24, "edit_hour"))
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("edit_hour_"))
-async def edit_hour(callback: CallbackQuery, state: FSMContext):
+async def edit_hour(callback: CallbackQuery, state: FSMContext, lang):
     hour = int(callback.data.split("_")[2])
     await state.update_data(time=hour)
-    await callback.message.answer("Выберите новый месяц", reply_markup=create_keyboard(12, "edit_month"))
+    await callback.message.answer(texts[lang]["new_month"], reply_markup=create_keyboard(12, "edit_month"))
     await state.set_state(Edit.month)
     await callback.answer()
 
 @dp.callback_query(F.data.startswith("edit_month_"))
-async def edit_month(callback: CallbackQuery, state: FSMContext):
+async def edit_month(callback: CallbackQuery, state: FSMContext, lang):
     month = int(callback.data.split("_")[2])
     await state.update_data(month=month)
     if month in [1, 3, 5, 7, 8, 10, 12]:
@@ -275,12 +312,12 @@ async def edit_month(callback: CallbackQuery, state: FSMContext):
         keyboard = create_keyboard(28, "edit_day")
     else:
         keyboard = create_keyboard(30, "edit_day")
-    await callback.message.answer("Выберите новый день", reply_markup=keyboard)
+    await callback.message.answer(texts[lang]["new_day"], reply_markup=keyboard)
     await state.set_state(Edit.day)
     await callback.answer()
 
 @dp.callback_query(F.data.startswith("edit_day_"))
-async def edit_day(callback: CallbackQuery, state: FSMContext):
+async def edit_day(callback: CallbackQuery, state: FSMContext, lang):
     day = int(callback.data.split("_")[2])
     await state.update_data(day=day)
     event = await state.get_data()
@@ -289,41 +326,41 @@ async def edit_day(callback: CallbackQuery, state: FSMContext):
         (event["time"], event["month"], event["day"], event["event_id"])
     )
     data.commit()
-    await callback.message.answer("Мероприятие успешно изменено")
+    await callback.message.answer(texts[lang]["updated"])
     await state.clear()
     await callback.answer()
 
 
 @dp.message(Command("regs"))
-async def cmd_regs(message: Message, state: FSMContext):
+async def cmd_regs(message: Message, state: FSMContext, lang):
     if not check_admin(message.from_user.id, cur):
-        await message.answer("Эта команда только для администраторов")
+        await message.answer(texts[lang]["admin_only"])
         return
     keyboard = create_events_keyboard("regevent", cur)
     if keyboard is None:
-        await message.answer("Мероприятий пока нет")
+        await message.answer(texts[lang]["empty"])
         return
-    await message.answer("Выберите мероприятие", reply_markup=keyboard)
+    await message.answer(texts[lang]["choose"], reply_markup=keyboard)
     await state.set_state(Regs.name)
 
 
 @dp.callback_query(Regs.name, F.data.startswith("regevent_"))
-async def Regs_name(callback: CallbackQuery, state: FSMContext):
+async def Regs_name(callback: CallbackQuery, state: FSMContext, lang):
     evid = int(callback.data.split("_")[1])
     cur.execute("select name from events where id = ?", (evid,))
     x = cur.fetchone()
     if x is None:
-        await callback.message.answer("Мероприятие не найдено")
+        await callback.message.answer(texts[lang]["missing"])
         await state.clear()
         await callback.answer()
         return
     cur.execute("select username from register where eventname = ?", (x[0],))
     reg = cur.fetchall()
     if reg == []:
-        await callback.message.answer(f"На мероприятие {x[0]} пока никто не записан")
+        await callback.message.answer(texts[lang]["no_regs"].format(x[0]))
         await callback.answer()
         return
-    mes = f"Регистрации на мероприятие {x[0]} ({len(reg)}):\n\n"
+    mes = texts[lang]["registrations"].format(x[0], len(reg))
     for n, i in enumerate(reg, 1):
         mes += f"{n}. {i[0]}\n"
     await callback.message.answer(mes)
